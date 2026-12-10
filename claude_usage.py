@@ -1,163 +1,124 @@
 #!/usr/bin/env python3
 """
-Claude Code status line — session & weekly usage from claude.ai
-Reads Claude Desktop cookies (macOS) and calls the usage API.
-Cache: 60s TTL in /tmp/claude_usage_cache.json
+Claude Code status line — session & weekly usage.
+
+Reads the JSON that Claude Code pipes to the status line command on stdin and
+renders the `rate_limits` block (five_hour / seven_day) it carries. No network,
+no Keychain, no third-party packages.
+
+Output: Session: 32% ███░░░░░ resets in 4h 8m  Weekly: 12% █░░░░░░░ resets in 5d 17h
 """
 
-import hashlib, json, os, sqlite3, subprocess, sys, time, urllib.request, urllib.error
+import json
+import sys
 from datetime import datetime, timezone
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from cryptography.hazmat.backends import default_backend
 
-CACHE_FILE       = "/tmp/claude_usage_cache.json"
-CACHE_TTL        = 60  # seconds
-COOKIES_DB       = os.path.expanduser("~/Library/Application Support/Claude/Cookies")
-KEYCHAIN_SERVICE = "Claude Safe Storage"
-KEYCHAIN_ACCOUNT = "Claude"
+# Set to a path to save the raw stdin JSON once per run (debugging only).
+DEBUG_DUMP = None
 
-# ── helpers ──────────────────────────────────────────────────────────────────
 
-def get_aes_key():
-    result = subprocess.run(
-        ["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT, "-w"],
-        capture_output=True, text=True
-    )
-    password = result.stdout.strip()
-    if not password:
-        raise RuntimeError("Could not read Claude Safe Storage key from Keychain")
-    return hashlib.pbkdf2_hmac("sha1", password.encode(), b"saltysalt", iterations=1003, dklen=16)
-
-def decrypt_cookie(enc_val, aes_key):
-    iv = b" " * 16
-    ciphertext = enc_val[3:]  # strip v10 prefix
-    cipher = Cipher(algorithms.AES(aes_key), modes.CBC(iv), backend=default_backend())
-    dec = cipher.decryptor()
-    decrypted = dec.update(ciphertext) + dec.finalize()
-    pad_len = decrypted[-1]
-    if 1 <= pad_len <= 16:
-        decrypted = decrypted[:-pad_len]
-    # Chrome/OSCrypt prepends 32 bytes of binary prefix before the actual value
-    return decrypted[32:].decode("ascii", errors="replace").rstrip("\x00")
-
-def get_cookies():
-    aes_key = get_aes_key()
-    conn = sqlite3.connect(COOKIES_DB)
-    cur = conn.cursor()
-    cur.execute(
-        "SELECT name, encrypted_value FROM cookies "
-        "WHERE host_key LIKE '%claude%' "
-        "AND name IN ('sessionKey', 'cf_clearance', 'anthropic-device-id')"
-    )
-    cookies = {}
-    for name, enc_val in cur.fetchall():
-        if enc_val and enc_val[:3] == b"v10":
-            cookies[name] = decrypt_cookie(enc_val, aes_key)
-    conn.close()
-    if not cookies:
-        raise RuntimeError("No Claude session cookies found — make sure Claude Desktop is installed and you are logged in")
-    return cookies
-
-def make_headers(cookies):
-    return {
-        "Cookie": "; ".join(f"{k}={v}" for k, v in cookies.items()),
-        "User-Agent": (
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-        ),
-        "Accept": "application/json",
-        "Referer": "https://claude.ai/",
-    }
-
-def get_org_id(cookies):
-    """Auto-discover the primary org ID from the API."""
-    req = urllib.request.Request("https://claude.ai/api/organizations", headers=make_headers(cookies))
-    with urllib.request.urlopen(req, timeout=8) as resp:
-        orgs = json.loads(resp.read())
-    # Prefer a non-personal org (has members), otherwise fall back to first
-    for org in orgs:
-        if org.get("capabilities") and "claude_pro" in org.get("capabilities", []):
-            return org["uuid"]
-    return orgs[0]["uuid"]
-
-def fetch_usage(cookies, org_id):
-    url = f"https://claude.ai/api/organizations/{org_id}/usage"
-    req = urllib.request.Request(url, headers=make_headers(cookies))
-    with urllib.request.urlopen(req, timeout=8) as resp:
-        return json.loads(resp.read())
-
-# ── formatting ────────────────────────────────────────────────────────────────
-
-def fmt_countdown(resets_at_iso):
-    if not resets_at_iso:
-        return "?"
+def read_stdin():
     try:
-        dt = datetime.fromisoformat(resets_at_iso)
-        remaining = dt - datetime.now(timezone.utc)
-        total_secs = int(remaining.total_seconds())
-        if total_secs <= 0:
-            return "soon"
-        days  = total_secs // 86400
-        hours = (total_secs % 86400) // 3600
-        mins  = (total_secs % 3600)  // 60
-        if days > 0:
-            return f"{days}d {hours}h"
-        return f"{hours}h {mins}m"
+        raw = sys.stdin.read()
     except Exception:
+        return {}
+    if DEBUG_DUMP:
+        try:
+            with open(DEBUG_DUMP, "w") as f:
+                f.write(raw)
+        except Exception:
+            pass
+    try:
+        return json.loads(raw) if raw.strip() else {}
+    except Exception:
+        return {}
+
+
+def parse_resets_at(value):
+    """Accept epoch seconds, epoch milliseconds or an ISO 8601 string."""
+    if value is None or value == "":
+        return None
+    try:
+        if isinstance(value, (int, float)):
+            secs = float(value)
+            if secs > 1e12:  # milliseconds
+                secs /= 1000
+            return datetime.fromtimestamp(secs, tz=timezone.utc)
+        text = str(value).strip()
+        if text.isdigit():
+            return parse_resets_at(int(text))
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except Exception:
+        return None
+
+
+def fmt_countdown(value):
+    """Return '4h 43m' or '5d 17h'."""
+    dt = parse_resets_at(value)
+    if dt is None:
         return "?"
+    total_secs = int((dt - datetime.now(timezone.utc)).total_seconds())
+    if total_secs <= 0:
+        return "soon"
+    days = total_secs // 86400
+    hours = (total_secs % 86400) // 3600
+    mins = (total_secs % 3600) // 60
+    if days > 0:
+        return f"{days}d {hours}h"
+    return f"{hours}h {mins}m"
+
 
 def bar(pct, width=8):
+    pct = max(0, min(100, pct))
     filled = round(pct / 100 * width)
     return "█" * filled + "░" * (width - filled)
 
+
+def pct_of(window):
+    value = window.get("utilization")
+    if value is None:
+        value = window.get("used_percentage", window.get("percent", 0))
+    try:
+        return float(value or 0)
+    except Exception:
+        return 0.0
+
+
+def render_window(label, window):
+    pct = pct_of(window)
+    countdown = fmt_countdown(window.get("resets_at"))
+    resets = "resets soon" if countdown == "soon" else f"resets in {countdown}"
+    return f"{label}: {pct:.0f}% {bar(pct)} {resets}"
+
+
 def render(data):
-    s5 = data.get("five_hour", {}) or {}
-    s7 = data.get("seven_day", {}) or {}
-    p5 = s5.get("utilization", 0)
-    p7 = s7.get("utilization", 0)
-    r5 = fmt_countdown(s5.get("resets_at"))
-    r7 = fmt_countdown(s7.get("resets_at"))
-    return f"Session: {p5:.0f}% {bar(p5)} resets in {r5}  Weekly: {p7:.0f}% {bar(p7)} resets in {r7}"
+    limits = data.get("rate_limits") or {}
+    parts = []
+    if limits.get("five_hour"):
+        parts.append(render_window("Session", limits["five_hour"]))
+    if limits.get("seven_day"):
+        parts.append(render_window("Weekly", limits["seven_day"]))
+    if parts:
+        return "  ".join(parts)
 
-# ── cache ─────────────────────────────────────────────────────────────────────
+    # No usage data yet (first request of the session, or an older Claude Code):
+    # show the context window instead of leaving the line blank.
+    ctx = data.get("context_window") or {}
+    used = ctx.get("used_percentage")
+    if used is not None:
+        return f"Context: {float(used):.0f}% {bar(float(used))}  Usage: waiting for first response"
+    return "Usage: waiting for first response"
 
-def load_cache():
-    try:
-        with open(CACHE_FILE) as f:
-            c = json.load(f)
-        if time.time() - c.get("ts", 0) < CACHE_TTL:
-            return c.get("output"), c.get("org_id")
-    except Exception:
-        pass
-    return None, None
-
-def save_cache(output, org_id):
-    try:
-        with open(CACHE_FILE, "w") as f:
-            json.dump({"ts": time.time(), "output": output, "org_id": org_id}, f)
-    except Exception:
-        pass
-
-# ── main ──────────────────────────────────────────────────────────────────────
 
 def main():
-    cached_output, cached_org = load_cache()
-    if cached_output:
-        print(cached_output)
-        return
-
     try:
-        cookies = get_cookies()
-        org_id  = cached_org or get_org_id(cookies)
-        data    = fetch_usage(cookies, org_id)
-        output  = render(data)
-    except Exception as e:
-        output  = ""
-        org_id  = None
+        print(render(read_stdin()))
+    except Exception:
+        print("")
 
-    if output:
-        save_cache(output, org_id)
-    print(output)
 
 if __name__ == "__main__":
     main()
